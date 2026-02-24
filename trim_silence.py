@@ -3,7 +3,6 @@ import subprocess
 import re
 from pathlib import Path
 import tempfile
-import os
 
 
 def ffprobe_duration(path):
@@ -94,6 +93,34 @@ def invert_intervals(silences, duration):
     return keeps
 
 
+def filter_short_keeps(keeps, min_keep):
+    if min_keep <= 0:
+        return keeps
+    return [(s, e) for (s, e) in keeps if (e - s) >= min_keep]
+
+
+def merge_intervals(intervals):
+    if not intervals:
+        return []
+    items = sorted(intervals)
+    merged = [items[0]]
+    for s, e in items[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + 1e-3:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def add_padding(keeps, pre_roll, post_roll, duration):
+    if pre_roll <= 0 and post_roll <= 0:
+        return keeps
+    expanded = [(max(0.0, s - pre_roll), e + post_roll) for (s, e) in keeps]
+    clamped = [(s, min(e, duration)) for (s, e) in expanded if e > s]
+    return merge_intervals(clamped)
+
+
 def extract_segments(input_path, keeps, tempdir, reencode=False):
     seg_paths = []
     for i, (s, e) in enumerate(keeps):
@@ -116,16 +143,60 @@ def extract_segments(input_path, keeps, tempdir, reencode=False):
     return seg_paths
 
 
-def concat_segments(seg_paths, output_path, tempdir):
+def reencode_with_filtergraph(input_path, keeps, output_path):
+    if not keeps:
+        raise RuntimeError("No segments to keep")
+
+    filter_parts = []
+    concat_inputs = []
+    for i, (s, e) in enumerate(keeps):
+        filter_parts.append(f"[0:v]trim=start={s}:end={e},setpts=PTS-STARTPTS[v{i}]")
+        filter_parts.append(f"[0:a]atrim=start={s}:end={e},asetpts=PTS-STARTPTS[a{i}]")
+        concat_inputs.append(f"[v{i}][a{i}]")
+
+    filter_parts.append(
+        "".join(concat_inputs) + f"concat=n={len(keeps)}:v=1:a=1[vout][aout]"
+    )
+    filter_complex = ";".join(filter_parts)
+
+    # On Windows, very long filter graphs can exceed command-line limits.
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".ffscript", delete=False, encoding="utf-8") as f:
+        f.write(filter_complex)
+        script_path = Path(f.name)
+
+    try:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y",
+            "-i", str(input_path),
+            "-filter_complex_script", str(script_path),
+            "-map", "[vout]", "-map", "[aout]",
+            "-c:v", "libx264", "-c:a", "aac",
+            str(output_path),
+        ]
+        subprocess.run(cmd, check=True)
+    finally:
+        script_path.unlink(missing_ok=True)
+
+
+def concat_segments(seg_paths, output_path, tempdir, reencode=False):
     listfile = Path(tempdir) / "segments.txt"
     with open(listfile, "w", encoding="utf-8") as f:
         for p in seg_paths:
             f.write(f"file '{p.as_posix()}'\n")
-    cmd = [
-        "ffmpeg", "-hide_banner", "-y",
-        "-f", "concat", "-safe", "0", "-i", str(listfile),
-        "-c", "copy", str(output_path)
-    ]
+    if reencode:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(listfile),
+            "-map", "0",
+            "-c:v", "libx264", "-c:a", "aac", str(output_path)
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-hide_banner", "-y",
+            "-f", "concat", "-safe", "0", "-i", str(listfile),
+            "-map", "0",
+            "-c", "copy", str(output_path)
+        ]
     subprocess.run(cmd, check=True)
 
 
@@ -135,6 +206,24 @@ def main():
     p.add_argument("output", help="Output MP4 file")
     p.add_argument("--noise", type=float, default=-30.0, help="Noise threshold in dB (default -30)")
     p.add_argument("--min_silence", type=float, default=0.5, help="Minimum silence length in seconds")
+    p.add_argument(
+        "--min_keep",
+        type=float,
+        default=2.0,
+        help="Minimum non-silent segment length to keep in seconds (default 2.0)",
+    )
+    p.add_argument(
+        "--pre_roll",
+        type=float,
+        default=0.0,
+        help="Seconds to keep before each kept segment (default 0.0)",
+    )
+    p.add_argument(
+        "--post_roll",
+        type=float,
+        default=0.0,
+        help="Seconds to keep after each kept segment (default 0.0)",
+    )
     p.add_argument("--reencode", action="store_true", help="Re-encode segments for accurate cutting")
     args = p.parse_args()
 
@@ -145,16 +234,27 @@ def main():
 
     duration = ffprobe_duration(inp)
     silences = detect_silence(inp, noise_db=args.noise, min_silence_len=args.min_silence)
-    keeps = invert_intervals(silences, duration)
+    raw_keeps = invert_intervals(silences, duration)
+    keeps = filter_short_keeps(raw_keeps, args.min_keep)
+    dropped = len(raw_keeps) - len(keeps)
+    keeps = add_padding(keeps, args.pre_roll, args.post_roll, duration)
+    print(
+        f"Detected {len(raw_keeps)} non-silent segments, keeping {len(keeps)} "
+        f"(dropped {dropped} shorter than {args.min_keep:.2f}s, "
+        f"pre-roll {args.pre_roll:.2f}s, post-roll {args.post_roll:.2f}s)"
+    )
 
     if not keeps:
-        print("No non-silent segments found — copying input to output")
+        print("No segments matched after filtering - copying input to output")
         out.write_bytes(inp.read_bytes())
         return
 
-    with tempfile.TemporaryDirectory() as td:
-        segs = extract_segments(inp, keeps, td, reencode=args.reencode)
-        concat_segments(segs, out, td)
+    if args.reencode:
+        reencode_with_filtergraph(inp, keeps, out)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            segs = extract_segments(inp, keeps, td, reencode=False)
+            concat_segments(segs, out, td, reencode=False)
 
     print(f"Wrote trimmed output to: {out}")
 
